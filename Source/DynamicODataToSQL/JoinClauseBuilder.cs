@@ -20,7 +20,7 @@ public class JoinClauseBuilder(IEnumerable<IEdmNavigationProperty> navigationPro
             var lookupTable = navigationProperty.Type.Definition as EdmEntityType;
             var entitySet = entitySetLookup[lookupTable.Name];
 
-            queryIn = queryIn.Join($"{entitySet.Name} as {navigationProperty.Name}", j =>
+            queryIn = queryIn.LeftJoin($"{entitySet.Name} as {navigationProperty.Name}", j =>
             {
                 foreach (var pair in navigationProperty.ReferentialConstraint.PropertyPairs)
                 {

@@ -2,6 +2,7 @@ namespace DynamicODataSampleService.Controllers;
 
 using System;
 using System.Collections.Generic;
+using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
@@ -41,25 +42,16 @@ public class TablesController : ControllerBase
 
     [HttpGet("{tableName}", Name = "QueryRecords")]
     public async Task<IActionResult> QueryAsync(string tableName,
-        [FromQuery(Name = "$select")] string select,
-        [FromQuery(Name = "$filter")] string filter,
-        [FromQuery(Name = "$orderby")] string orderby,
-        [FromQuery(Name = "$top")] int top = 10,
-        [FromQuery(Name = "$skip")] int skip = 0)
+        [FromQuery(Name = "$top"), Range(0, int.MaxValue - 1)] int top = 10,
+        [FromQuery(Name = "$skip"), Range(0, int.MaxValue)] int skip = 0)
     {
         (string, IDictionary<string, object>) query;
         try
         {
-            query = _oDataToSqlConverter.ConvertToSQL(tableName,
-                    new Dictionary<string, string>
-                    {
-                        { "select", select },
-                        { "filter", filter },
-                        { "orderby", orderby },
-                        { "top", (top + 1).ToString(null,CultureInfo.InvariantCulture) },
-                        { "skip", skip.ToString(null,CultureInfo.InvariantCulture) }
-                    }
-                );
+            var options = QueryOptionsWithoutPaging();
+            options["$top"] = (top + 1).ToString(CultureInfo.InvariantCulture);
+            options["$skip"] = skip.ToString(CultureInfo.InvariantCulture);
+            query = _oDataToSqlConverter.ConvertToSQL(tableName, options);
         }
         catch (Exception ex) when (ex is ODataException or NotSupportedException)
         {
@@ -81,7 +73,7 @@ public class TablesController : ControllerBase
         {
             Count = isLastPage ? rows.Count() : rows.Count() - 1,
             Value = rows.Take(top),
-            NextLink = isLastPage ? null : BuildNextLink(tableName, @select, filter, @orderby, top, skip)
+            NextLink = isLastPage || top == 0 ? null : BuildNextLink(tableName, top, skip)
         };
 
         var serializerSettings = new JsonSerializerOptions
@@ -91,23 +83,20 @@ public class TablesController : ControllerBase
         return new JsonResult(result, serializerSettings);
     }
 
-    private string BuildNextLink(string tableName,
-        string select,
-        string filter,
-        string orderby,
-        int top,
-        int skip
-        )
-    {
-        var nextLink = Url.Link("QueryRecords", new { tableName });
-        nextLink = nextLink
-            .SetQueryParam("select", select)
-            .SetQueryParam("filter", filter)
-            .SetQueryParam("orderBy", orderby)
-            .SetQueryParam("top", top)
-            .SetQueryParam("skip", skip + top);
+    private Dictionary<string, string> QueryOptionsWithoutPaging() =>
+        Request.Query
+            .Where(q => q.Key.ToUpperInvariant() is not ("$TOP" or "$SKIP"))
+            .ToDictionary(q => q.Key, q => q.Value.ToString());
 
-        return nextLink;
+    private string BuildNextLink(string tableName, int top, int skip)
+    {
+        var nextLink = new Url(Url.Link("QueryRecords", new { tableName }));
+        foreach (var (name, value) in QueryOptionsWithoutPaging())
+        {
+            nextLink.SetQueryParam(name, value);
+        }
+
+        return nextLink.SetQueryParam("$top", top).SetQueryParam("$skip", skip + top);
     }
 }
 

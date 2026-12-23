@@ -322,10 +322,10 @@ public class ODataToSqlConverterTests(ITestOutputHelper output)
                 {"select", "Name, Type" },
                 {"filter", "toupper(Name) eq 'Tea'" },
             };
-            var expectedSQL = @"SELECT [Products].[Name], [Products].[Type] FROM [Products] WHERE LOWER([Products].[Name]) LIKE @p0";
+            var expectedSQL = @"SELECT [Products].[Name], [Products].[Type] FROM [Products] WHERE UPPER([Products].[Name]) = @p0";
             var expectedSQLParams = new Dictionary<string, object>
             {
-                {"@p0", "tea"}
+                {"@p0", "TEA"}
             };
             yield return new object[] { testName, tableName, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -356,7 +356,7 @@ public class ODataToSqlConverterTests(ITestOutputHelper output)
             {
                 {"apply","compute(year(OrderDate) as yr, month(OrderDate) as mn)/groupby((yr,mn),aggregate(value with average as AvgValue))" }
             };
-            var expectedSQL = @"SELECT [yr], [mn], AVG([value]) AS [AvgValue] FROM (SELECT *, year([OrderDate]) as yr, month([OrderDate]) as mn FROM [Orders]) AS [apply] GROUP BY [yr], [mn]";
+            var expectedSQL = @"SELECT [yr], [mn], AVG([value]) AS [AvgValue] FROM (SELECT *, year([OrderDate]) AS [yr], month([OrderDate]) AS [mn] FROM [Orders]) AS [apply] GROUP BY [yr], [mn]";
             var expectedSQLParams = new Dictionary<string, object> { };
             yield return new object[] { testName, tableName, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -422,10 +422,11 @@ public class ODataToSqlConverterTests(ITestOutputHelper output)
                 {"select", "Name, Type" },
                 {"filter", "indexof(toupper(Name),'Tea') eq 1" },
             };
-            var expectedSQL = @"SELECT [Products].[Name], [Products].[Type] FROM [Products] WHERE LOWER([Products].[Name]) like @p0";
+            var expectedSQL = @"SELECT [Products].[Name], [Products].[Type] FROM [Products] WHERE (CHARINDEX(@p0, UPPER([Products].[Name])) - 1) = @p1";
             var expectedSQLParams = new Dictionary<string, object>
             {
-                {"@p0", "%tea%"}
+                {"@p0", "TEA"},
+                {"@p1", 1}
             };
             yield return new object[] { testName, tableName, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -544,7 +545,7 @@ public class ODataToSqlConverterTests(ITestOutputHelper output)
                 {"filter", "Product/Id eq 1" },
             };
             var expectedSQL = @"SELECT [Orders].[OrderId], [Orders].[Amount] FROM [Orders] 
-INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId]) WHERE [Product].[Id] = @p0";
+LEFT JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId]) WHERE [Product].[Id] = @p0";
             var expectedSQLParams = new Dictionary<string, object>
             {
                 {"@p0", 1}
@@ -562,7 +563,7 @@ INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId]) WH
                 {"filter", "contains(Product/Name, 'a')" },
             };
             var expectedSQL = @"SELECT [Orders].[OrderId], [Orders].[Amount] FROM [Orders] 
-INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId]) WHERE [Product].[Name] LIKE @p0";
+LEFT JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId]) WHERE [Product].[Name] LIKE @p0";
             var expectedSQLParams = new Dictionary<string, object>
             {
                 {"@p0", "%a%"}
@@ -600,7 +601,7 @@ INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId]) WH
                 {"expand", "Product($select=Name)" },
             };
             var expectedSQL = @"SELECT [Product].[Name] AS [Product.Name], [Orders].[OrderId], [Orders].[Amount] FROM [Orders] 
-INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
+LEFT JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
             var expectedSQLParams = new Dictionary<string, object>();
             yield return new object[] { testName, tableName, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -615,7 +616,7 @@ INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
                 {"expand", "Product" },
             };
             var expectedSQL = @"SELECT [Product].[Id] AS [Product.Id], [Product].[Name] AS [Product.Name], [Product].[Type] AS [Product.Type], [Product].[TotalInventory] AS [Product.TotalInventory], [Product].[TimeCreated] AS [Product.TimeCreated], [Product].[Origin] AS [Product.Origin], [Product].[Spaced Column] AS [Product.Spaced Column], [Orders].[OrderId], [Orders].[Amount] FROM [Orders] 
-INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
+LEFT JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
             var expectedSQLParams = new Dictionary<string, object>();
             yield return new object[] { testName, tableName, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -629,7 +630,7 @@ INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
                 {"expand", "Product" },
             };
             var expectedSQL = @"SELECT [Orders].[OrderId], [Orders].[TotalAmount], [Orders].[Country], [Orders].[Amount], [Orders].[OrderDate], [Orders].[value], [Orders].[ProductId], [Product].[Id] AS [Product.Id], [Product].[Name] AS [Product.Name], [Product].[Type] AS [Product.Type], [Product].[TotalInventory] AS [Product.TotalInventory], [Product].[TimeCreated] AS [Product.TimeCreated], [Product].[Origin] AS [Product.Origin], [Product].[Spaced Column] AS [Product.Spaced Column] FROM [Orders] 
-INNER JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
+LEFT JOIN [Products] AS [Product] ON ([Product].[Id] = [Orders].[ProductId])";
             var expectedSQLParams = new Dictionary<string, object>();
             yield return new object[] { testName, tableName, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }

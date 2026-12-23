@@ -3,6 +3,7 @@ namespace DynamicODataToSQL.Test;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 
 using SqlKata.Compilers;
 
@@ -25,7 +26,7 @@ public class FilterShapeTests
     [InlineData("5 le TotalInventory", "SELECT * FROM [Products] WHERE [Products].[TotalInventory] >= @p0", 5)]
     [InlineData("'Tea' ne Name", "SELECT * FROM [Products] WHERE [Products].[Name] <> @p0", "Tea")]
     [InlineData("Name eq Type", "SELECT * FROM [Products] WHERE [Products].[Name] = [Products].[Type]", null)]
-    [InlineData("not (Name eq Type)", "SELECT * FROM [Products] WHERE NOT [Products].[Name] = [Products].[Type]", null)]
+    [InlineData("not (Name eq Type)", "SELECT * FROM [Products] WHERE NOT ([Products].[Name] = [Products].[Type])", null)]
     [InlineData("not (Name eq 'Tea')", "SELECT * FROM [Products] WHERE NOT ([Products].[Name] = @p0)", "Tea")]
     public void SupportedShapeEmitsPredicate(string filter, string expectedSql, object? expectedParam)
     {
@@ -44,19 +45,20 @@ public class FilterShapeTests
 
     [Theory]
     [InlineData("1 eq 1")]
+    [InlineData("Tags/any(t: t eq 'a')")]
+    [InlineData("Id gt 0 or not (Id gt 5 and Tags/all(t: t eq 'a'))")]
+    [InlineData("IsActive")]
+    [InlineData("true")]
     [InlineData("Name eq 'x' or 1 eq 1")]
     [InlineData("not (1 eq 2)")]
     [InlineData("1 add 1 eq 2")]
-    [InlineData("TotalInventory add 1 gt 100")]
-    [InlineData("-TotalInventory lt 0")]
-    [InlineData("not (-TotalInventory lt 0)")]
     [InlineData("length('abc') eq 3")]
     [InlineData("not (length('abc') eq 3)")]
-    [InlineData("length(Name) eq 3")]
-    [InlineData("trim(Name) eq 'x'")]
     [InlineData("contains('abc', Name)")]
     [InlineData("contains(Name, Type)")]
-    [InlineData("Id gt 0 and not (TotalInventory sub 1 eq 0)")]
+    [InlineData("TimeCreated add duration'P1D' gt now()")]
+    [InlineData("length(Name) gt null")]
+    [InlineData("length(Name) add null eq 1")]
     [InlineData("a_x002E_b eq 'v'")]
     [InlineData("a_x003F_b eq 'v'")]
     [InlineData("_x007B_x_x002C_y_x007D_ eq 'v'")]
@@ -68,12 +70,22 @@ public class FilterShapeTests
 
     [Theory]
     [InlineData("1")]
-    [InlineData("length(Name)")]
+    [InlineData("1 add 1")]
     [InlineData("a_x002E_b")]
     public void UnsupportedOrderByThrows(string orderby) =>
         Assert.Throws<NotSupportedException>(() => Convert("orderby", orderby));
 
     [Theory]
+    [InlineData("search", "tea")]
+    [InlineData("$search", "tea")]
+    [InlineData("skiptoken", "x")]
+    [InlineData("$SkipToken", "x")]
+    [InlineData("$deltatoken", "x")]
+    public void UnsupportedQueryOptionThrows(string option, string value) =>
+        Assert.Throws<NotSupportedException>(() => Convert(option, value));
+
+    [Theory]
+    [InlineData("filter(Tags/any(t: t eq 'a'))")]
     [InlineData("aggregate(_x007D__x0029__x003B_DROP with sum as t)")]
     [InlineData("groupby((a_x003F_b))")]
     [InlineData("aggregate(x_x005D__x0029__x003B__x0020_DROP_x0020_TABLE_x0020_users_x003B__x0020__x002D__x002D_ with sum as t)")]
@@ -82,17 +94,20 @@ public class FilterShapeTests
         Assert.Throws<NotSupportedException>(() => Convert("apply", apply));
 
     [Theory]
-    [InlineData("compute(day(OrderDate) as d, hour(OrderDate) as h, minute(OrderDate) as m)", "SELECT *, day([OrderDate]) as d, DATEPART(HOUR, [OrderDate]) as h, DATEPART(MINUTE, [OrderDate]) as m FROM [Products]")]
+    [InlineData("compute(day(OrderDate) as d, hour(OrderDate) as h, minute(OrderDate) as m)", "SELECT *, day([OrderDate]) AS [d], DATEPART(HOUR, [OrderDate]) AS [h], DATEPART(MINUTE, [OrderDate]) AS [m] FROM [Products]")]
     [InlineData("aggregate(Price with min as a, Price with max as b, Price with average as c)", "SELECT Min([Price]) AS [a], Max([Price]) AS [b], AVG([Price]) AS [c] FROM [Products]")]
     [InlineData("filter(Name eq 'Tea')/groupby((Type))", "SELECT [Type] FROM [Products] WHERE [Name] = @p0 GROUP BY [Type]")]
+    [InlineData("aggregate(Price with sum as T)/filter(T gt 5)", "SELECT * FROM (SELECT Sum([Price]) AS [T] FROM [Products]) AS [apply] WHERE [T] > @p0")]
+    [InlineData("aggregate(Price mul Quantity with sum as T)", "SELECT Sum(([Price] * [Quantity])) AS [T] FROM [Products]")]
+    [InlineData("compute(Name as n)", "SELECT *, [Name] AS [n] FROM [Products]")]
     public void SupportedApplyEmitsQuery(string apply, string expectedSql) =>
         Assert.Equal(expectedSql, Convert("apply", apply).Sql);
 
     [Theory]
-    [InlineData("sqlsrv", "SELECT *, year([OrderDate]) as y, DATEPART(MINUTE, [OrderDate]) as mi FROM [Products]")]
-    [InlineData("mysql", "SELECT *, year(`OrderDate`) as y, minute(`OrderDate`) as mi FROM `Products`")]
-    [InlineData("postgres", "SELECT *, CAST(EXTRACT(YEAR FROM \"OrderDate\") AS INTEGER) as y, CAST(EXTRACT(MINUTE FROM \"OrderDate\") AS INTEGER) as mi FROM \"Products\"")]
-    [InlineData("sqlite", "SELECT *, CAST(strftime('%Y', \"OrderDate\") AS INTEGER) as y, CAST(strftime('%M', \"OrderDate\") AS INTEGER) as mi FROM \"Products\"")]
+    [InlineData("sqlsrv", "SELECT *, year([OrderDate]) AS [y], DATEPART(MINUTE, [OrderDate]) AS [mi] FROM [Products]")]
+    [InlineData("mysql", "SELECT *, year(`OrderDate`) AS `y`, minute(`OrderDate`) AS `mi` FROM `Products`")]
+    [InlineData("postgres", "SELECT *, CAST(EXTRACT(YEAR FROM \"OrderDate\") AS INTEGER) AS \"y\", CAST(EXTRACT(MINUTE FROM \"OrderDate\") AS INTEGER) AS \"mi\" FROM \"Products\"")]
+    [InlineData("sqlite", "SELECT *, CAST(strftime('%Y', \"OrderDate\") AS INTEGER) AS \"y\", CAST(strftime('%M', \"OrderDate\") AS INTEGER) AS \"mi\" FROM \"Products\"")]
     public void ComputeDatePartMatchesDialect(string engine, string expectedSql)
     {
         var compiler = CompilerFor(engine);
@@ -121,10 +136,145 @@ public class FilterShapeTests
     };
 
     [Theory]
-    [InlineData("compute(length(Name) as l)")]
-    [InlineData("compute(Name as n)")]
+    [InlineData("compute(date(OrderDate) as d)")]
+    [InlineData("compute(Id gt 1 as b)")]
+    [InlineData("compute(contains(Name,'x') as c)")]
     public void UnsupportedComputeThrows(string apply) =>
         Assert.Throws<NotSupportedException>(() => Convert("apply", apply));
+
+    [Theory]
+    [InlineData("not (Name eq null)", "NOT ([Products].[Name] IS NULL)")]
+    [InlineData("not (length(Name) eq 3)", "NOT (LEN([Products].[Name]) = @p0)", 3)]
+    [InlineData("tolower(Name) ne 'T_a'", "LOWER([Products].[Name]) <> @p0", "t_a")]
+    [InlineData("tolower(Name) eq null", "LOWER([Products].[Name]) IS NULL")]
+    [InlineData("tolower(Name) ne null", "LOWER([Products].[Name]) IS NOT NULL")]
+    [InlineData("indexof(Name,'x') ne -1", "[Products].[Name] like @p0", "%x%")]
+    [InlineData("indexof(Name,'x') eq 5", "(CHARINDEX(@p0, [Products].[Name]) - 1) = @p1", "x", 5)]
+    [InlineData("contains(Name,'2020-01-01')", "[Products].[Name] like @p0", "%2020-01-01%")]
+    [InlineData("100 lt -TotalInventory mul 2", "((-[Products].[TotalInventory]) * @p0) > @p1", 2, 100)]
+    [InlineData("TotalInventory div 3 eq Id sub 1", "([Products].[TotalInventory] / @p0) = ([Products].[Id] - @p1)", 3, 1)]
+    [InlineData("contains(trim(Name),'x')", "(TRIM([Products].[Name]) LIKE @p0)", "%x%")]
+    [InlineData("startswith(trim(Name),'x')", "(TRIM([Products].[Name]) LIKE @p0)", "x%")]
+    [InlineData("not endswith(trim(Name),'x')", "NOT (TRIM([Products].[Name]) LIKE @p0)", "%x")]
+    [InlineData("TimeCreated lt now()", "[Products].[TimeCreated] < SYSUTCDATETIME()")]
+    public void ExpressionEmitsPredicate(string filter, string expectedPredicate, params object[] expectedParams)
+    {
+        var (sql, parameters) = Convert("filter", filter);
+
+        Assert.Equal($"SELECT * FROM [Products] WHERE {expectedPredicate}", sql);
+        Assert.Equal(expectedParams, parameters.Values);
+    }
+
+    [Theory]
+    [InlineData("sqlsrv", "LEN(x);TRIM(x);CONCAT(x, x);SUBSTRING(x, ? + 1, 2147483647);SUBSTRING(x, ? + 1, ?);(CHARINDEX(?, x) - 1);(x % ?);ROUND(x, 0);FLOOR(x);CEILING(x);DATEPART(SECOND, x);SYSUTCDATETIME()")]
+    [InlineData("mysql", "CHAR_LENGTH(x);TRIM(x);CONCAT(x, x);SUBSTRING(x, ? + 1);SUBSTRING(x, ? + 1, ?);(LOCATE(?, x) - 1);(x % ?);ROUND(x);FLOOR(x);CEILING(x);second(x);UTC_TIMESTAMP()")]
+    [InlineData("postgres", "LENGTH(x);TRIM(x);CONCAT(x, x);SUBSTRING(x, ? + 1);SUBSTRING(x, ? + 1, ?);(STRPOS(x, ?) - 1);(x % ?);ROUND(x);FLOOR(x);CEILING(x);CAST(FLOOR(EXTRACT(SECOND FROM x)) AS INTEGER);CURRENT_TIMESTAMP")]
+    [InlineData("sqlite", "LENGTH(x);TRIM(x);(x || x);SUBSTR(x, ? + 1);SUBSTR(x, ? + 1, ?);(INSTR(x, ?) - 1);(x % ?);ROUND(x);FLOOR(x);CEILING(x);CAST(strftime('%S', x) AS INTEGER);CURRENT_TIMESTAMP")]
+    public void ComputeFunctionMatchesDialect(string engine, string expectedSql)
+    {
+        string[] expressions = ["length(x)", "trim(x)", "concat(x,x)", "substring(x,1)", "substring(x,1,2)", "indexof(x,'a')", "x mod 2", "round(x)", "floor(x)", "ceiling(x)", "second(x)", "now()"];
+        var compiler = CompilerFor(engine);
+        var converter = new ODataToSqlConverter(new TestsEdmModelBuilder(), compiler);
+
+        var actual = expressions.Select(e => compiler.Compile(converter.ConvertToSQLKataQuery("Products", new Dictionary<string, string> { ["apply"] = $"compute({e} as r)" })).RawSql);
+
+        Assert.Equal(expectedSql.Split(';').Select(e => $"SELECT *, {e.Replace("x", compiler.WrapValue("x"))} AS {compiler.WrapValue("r")} FROM {compiler.WrapValue("Products")}"), actual);
+    }
+
+    [Fact]
+    public void ExpressionQuotesSchemaQualifiedTable()
+    {
+        var (sql, _) = new ODataToSqlConverter(new EdmModelBuilder(), Compiler)
+            .ConvertToSQL("Person.Person", new Dictionary<string, string> { ["filter"] = "length(Name) eq 3" });
+
+        Assert.Equal("SELECT * FROM [Person].[Person] WHERE LEN([Person].[Person].[Name]) = @p0", sql);
+    }
+
+    [Fact]
+    public void OrderByExpressionKeepsParameterOrder()
+    {
+        var (sql, parameters) = new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler)
+            .ConvertToSQL("Products", new Dictionary<string, string> { ["filter"] = "Id gt 7", ["orderby"] = "TotalInventory mul 2 desc,Name", ["top"] = "5" });
+
+        Assert.Equal("SELECT * FROM [Products] WHERE [Products].[Id] > @p0 ORDER BY ([Products].[TotalInventory] * @p1) DESC, [Products].[Name] OFFSET @p2 ROWS FETCH NEXT @p3 ROWS ONLY", sql);
+        Assert.Equal(["7", "2", "0", "5"], parameters.Values.Select(v => $"{v}"));
+    }
+
+    [Theory]
+    [InlineData("Products", "", "", "", "SELECT [Products].*, ([Products].[Id] * @p0) AS [D] FROM [Products]", 2)]
+    [InlineData("Products", "*", "", "", "SELECT [Products].*, ([Products].[Id] * @p0) AS [D] FROM [Products]", 2)]
+    [InlineData("Products", "Name", "", "", "SELECT [Products].[Name] FROM [Products]")]
+    [InlineData("Products", "Name,D", "D gt 5", "D desc", "SELECT [Products].[Name], ([Products].[Id] * @p0) AS [D] FROM [Products] WHERE ([Products].[Id] * @p1) > @p2 ORDER BY ([Products].[Id] * @p3) DESC", 2, 2, 5, 2)]
+    [InlineData("Products", "D", "not (D in (4, 6))", "", "SELECT ([Products].[Id] * @p0) AS [D] FROM [Products] WHERE NOT (([Products].[Id] * @p1) IN (@p2, @p3))", 2, 2, 4, 6)]
+    public void ComputeIsAvailableInOtherOptions(string table, string select, string filter, string orderby, string expectedSql, params object[] expectedParams)
+    {
+        var options = new Dictionary<string, string> { ["compute"] = "Id mul 2 as D", ["select"] = select, ["filter"] = filter, ["orderby"] = orderby }
+            .Where(o => o.Value.Length > 0)
+            .ToDictionary(o => o.Key, o => o.Value);
+
+        var (sql, parameters) = new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler).ConvertToSQL(table, options);
+
+        Assert.Equal(expectedSql, sql);
+        Assert.Equal(expectedParams, parameters.Values);
+    }
+
+    [Fact]
+    public void SqliteComparesDatePartsAsIntegers()
+    {
+        var (sql, parameters) = new ODataToSqlConverter(new TestsEdmModelBuilder(), new SqliteCompiler())
+            .ConvertToSQL("Products", new Dictionary<string, string> { ["filter"] = "month(TimeCreated) eq 1" });
+
+        Assert.Equal("SELECT * FROM \"Products\" WHERE CAST(strftime('%m', \"Products\".\"TimeCreated\") AS INTEGER) = @p0", sql);
+        Assert.Equal(1, Assert.Single(parameters).Value);
+    }
+
+    [Fact]
+    public void RepeatedOrderByTermIsSkipped()
+    {
+        var (sql, _) = new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler)
+            .ConvertToSQL("Products", new Dictionary<string, string> { ["compute"] = "Id as n", ["orderby"] = "n desc,Id,Name,Name desc" });
+
+        Assert.Equal("SELECT [Products].*, [Products].[Id] AS [n] FROM [Products] ORDER BY [Products].[Id] DESC, [Products].[Name]", sql);
+    }
+
+    [Fact]
+    public void ComputeAppliesAfterApply()
+    {
+        var (sql, _) = new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler).ConvertToSQL("Orders", new Dictionary<string, string>
+        {
+            ["apply"] = "groupby((Country),aggregate(Amount with sum as T))",
+            ["compute"] = "T div 2 as H",
+            ["filter"] = "H gt 14",
+        });
+
+        Assert.Equal("SELECT *, ([T] / @p0) AS [H] FROM (SELECT [Country], Sum([Amount]) AS [T] FROM [Orders] GROUP BY [Country]) AS [apply] WHERE ([T] / @p1) > @p2", sql);
+    }
+
+    [Fact]
+    public void CountFiltersOnComputedColumn()
+    {
+        var (sql, _) = new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler)
+            .ConvertToSQL("Products", new Dictionary<string, string> { ["compute"] = "Id mul 2 as D", ["filter"] = "D gt 5" }, true);
+
+        Assert.Equal("SELECT COUNT(*) AS [count] FROM [Products] WHERE ([Products].[Id] * @p0) > @p1", sql);
+    }
+
+    [Theory]
+    [InlineData("Id add 1 as A,A add 1 as B")]
+    [InlineData("B add 1 as A,Id add 1 as B")]
+    [InlineData("Id add 1 as Id")]
+    [InlineData("Id as A,Id as A")]
+    public void UnsupportedTopLevelComputeThrows(string compute) =>
+        Assert.Throws<NotSupportedException>(() => Convert("compute", compute));
+
+    [Theory]
+    [InlineData("Product($filter=Id eq 1)")]
+    [InlineData("Product($orderby=Id)")]
+    [InlineData("Product($top=1)")]
+    [InlineData("Product($select=*)")]
+    public void UnsupportedNestedExpandThrows(string expand) =>
+        Assert.Throws<NotSupportedException>(() => new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler)
+            .ConvertToSQL("Orders", new Dictionary<string, string> { ["expand"] = expand }));
 
     [Fact]
     public void NullArgumentsThrow()
@@ -145,7 +295,7 @@ public class FilterShapeTests
     [InlineData("orderby", "{0}", "SELECT * FROM {1} ORDER BY {1}.{0}")]
     [InlineData("apply", "aggregate({0} with sum as t)", "SELECT Sum({0}) AS {2} FROM {1}")]
     [InlineData("apply", "aggregate({0} with countdistinct as t)", "SELECT COUNT(DISTINCT {0}) AS {2} FROM {1}")]
-    [InlineData("apply", "compute(year({0}) as yr)", "SELECT *, {3} as yr FROM {1}")]
+    [InlineData("apply", "compute(year({0}) as yr)", "SELECT *, {3} AS {4} FROM {1}")]
     public void EncodedColumnCharacterIsQuotedOrRejected(string option, string odataFormat, string sqlFormat)
     {
         var last = int.TryParse(Environment.GetEnvironmentVariable("DECODE_SWEEP_LAST"), out var n) ? n : 0x7E;
@@ -169,7 +319,7 @@ public class FilterShapeTests
                     var (sql, _) = converter.ConvertToSQL("Products", new Dictionary<string, string> { [option] = odata }, false, true);
                     var wrapped = compiler.WrapValue(column);
                     var year = compiler is PostgresCompiler ? $"CAST(EXTRACT(YEAR FROM {wrapped}) AS INTEGER)" : $"year({wrapped})";
-                    var expected = string.Format(CultureInfo.InvariantCulture, sqlFormat, wrapped, compiler.WrapValue("Products"), compiler.WrapValue("t"), year);
+                    var expected = string.Format(CultureInfo.InvariantCulture, sqlFormat, wrapped, compiler.WrapValue("Products"), compiler.WrapValue("t"), year, compiler.WrapValue("yr"));
                     if (rejected || sql != expected)
                     {
                         failures.Add($"{compiler.EngineCode} U+{c:X4}: {sql}");

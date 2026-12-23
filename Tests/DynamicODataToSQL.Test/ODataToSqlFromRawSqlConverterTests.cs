@@ -323,10 +323,10 @@ public class ODataToSqlFromRawSqlConverterTests(ITestOutputHelper output)
                 {"select", "Name, Type" },
                 {"filter", "toupper(Name) eq 'Tea'" },
             };
-            var expectedSQL = "WITH [RawSql] AS (SELECT * FROM [Products])\nSELECT [Name], [Type] FROM [RawSql] WHERE LOWER([Name]) LIKE @p0";
+            var expectedSQL = "WITH [RawSql] AS (SELECT * FROM [Products])\nSELECT [Name], [Type] FROM [RawSql] WHERE UPPER([Name]) = @p0";
             var expectedSQLParams = new Dictionary<string, object>
             {
-                {"@p0", "tea"}
+                {"@p0", "TEA"}
             };
             yield return new object[] { testName, rawSql, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -356,7 +356,7 @@ public class ODataToSqlFromRawSqlConverterTests(ITestOutputHelper output)
             {
                 {"apply","compute(year(OrderDate) as yr, month(OrderDate) as mn)/groupby((yr,mn),aggregate(value with average as AvgValue))" }
             };
-            var expectedSQL = "WITH [RawSql] AS (SELECT * FROM [Orders])\nSELECT [yr], [mn], AVG([value]) AS [AvgValue] FROM (SELECT *, year([OrderDate]) as yr, month([OrderDate]) as mn FROM [RawSql]) AS [apply] GROUP BY [yr], [mn]";
+            var expectedSQL = "WITH [RawSql] AS (SELECT * FROM [Orders])\nSELECT [yr], [mn], AVG([value]) AS [AvgValue] FROM (SELECT *, year([OrderDate]) AS [yr], month([OrderDate]) AS [mn] FROM [RawSql]) AS [apply] GROUP BY [yr], [mn]";
             var expectedSQLParams = new Dictionary<string, object> { };
             yield return new object[] { testName, rawSql, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }
@@ -400,7 +400,7 @@ public class ODataToSqlFromRawSqlConverterTests(ITestOutputHelper output)
             {
                 {"apply", "compute(year(OrderDate_x0029__x003B__x0020_DROP_x0020_TABLE_x0020_Users_x003B__x0020__x002D__x002D_) as yr)" }
             };
-            var expectedSQL = "WITH [RawSql] AS (SELECT * FROM [Orders])\nSELECT *, year([OrderDate); DROP TABLE Users; --]) as yr FROM [RawSql]";
+            var expectedSQL = "WITH [RawSql] AS (SELECT * FROM [Orders])\nSELECT *, year([OrderDate); DROP TABLE Users; --]) AS [yr] FROM [RawSql]";
             var expectedSQLParams = new Dictionary<string, object> { };
             yield return new object[] { testName, rawSql, tryToParseDates, odataQueryParams, false, expectedSQL, expectedSQLParams };
         }

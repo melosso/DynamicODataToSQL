@@ -1,10 +1,8 @@
 namespace DynamicODataToSQL;
 
 using System;
-using System.Collections.Generic;
 using System.Linq;
 
-using Microsoft.OData.UriParser;
 using Microsoft.OData.UriParser.Aggregation;
 
 using SqlKata;
@@ -36,7 +34,7 @@ public class ApplyClauseBuilder(Compiler compiler, ColumnNameResolver columnName
         var i = 0;
         foreach (var node in applyClause.Transformations)
         {
-            // Supported nodes, Aggragate is always the end node
+            // Supported nodes
             // 1. Aggregate
             // 2. GroupBy
             // 3. GroupBy / Aggregate
@@ -51,25 +49,14 @@ public class ApplyClauseBuilder(Compiler compiler, ColumnNameResolver columnName
                 queryIn = new Query().From(queryIn, "apply");
             }
 
-            switch (node.Kind)
+            queryIn = node.Kind switch
             {
-                case TransformationNodeKind.Aggregate:
-                    queryIn = Visit(queryIn, node as AggregateTransformationNode);
-                    // Aggregate is end node so return here
-                    return queryIn;
-                case TransformationNodeKind.GroupBy:
-                    queryIn = Visit(queryIn, node as GroupByTransformationNode);
-                    break;
-                case TransformationNodeKind.Filter:
-                    queryIn = Visit(queryIn, node as FilterTransformationNode, tryToParseDates);
-                    break;
-                case TransformationNodeKind.Compute:
-                    queryIn = Visit(queryIn, node as ComputeTransformationNode);
-                    break;
-                case TransformationNodeKind.Expand:
-                default:
-                    throw new NotSupportedException($"TransformationNode not {node.Kind:g} supported");
-            }
+                TransformationNodeKind.Aggregate => Visit(queryIn, node as AggregateTransformationNode),
+                TransformationNodeKind.GroupBy => Visit(queryIn, node as GroupByTransformationNode),
+                TransformationNodeKind.Filter => Visit(queryIn, node as FilterTransformationNode, tryToParseDates),
+                TransformationNodeKind.Compute => Visit(queryIn, node as ComputeTransformationNode),
+                TransformationNodeKind.Expand or _ => throw new NotSupportedException($"TransformationNode not {node.Kind:g} supported"),
+            };
             i++;
         }
         return queryIn;
@@ -81,14 +68,21 @@ public class ApplyClauseBuilder(Compiler compiler, ColumnNameResolver columnName
         {
             if (expr.AggregateKind == AggregateExpressionKind.PropertyAggregate)
             {
-                queryIn = expr.Method switch
+                if (expr.Method == AggregationMethod.VirtualPropertyCount)
                 {
-                    AggregationMethod.Sum or AggregationMethod.Min or AggregationMethod.Max => queryIn.SelectRaw($"{expr.Method:g}({columnNameResolver.GetColumnName(expr.Expression, true)}) AS {_compiler.WrapValue(expr.Alias)}"),
-                    AggregationMethod.Average => queryIn.SelectRaw($"AVG({columnNameResolver.GetColumnName(expr.Expression, true)}) AS {_compiler.WrapValue(expr.Alias)}"),
-                    AggregationMethod.CountDistinct => queryIn.SelectRaw($"COUNT(DISTINCT {columnNameResolver.GetColumnName(expr.Expression, true)}) AS {_compiler.WrapValue(expr.Alias)}"),
-                    AggregationMethod.VirtualPropertyCount => queryIn.SelectRaw($"COUNT(1) AS {_compiler.WrapValue(expr.Alias)}"),
-                    AggregationMethod.Custom or _ => throw new NotSupportedException($"Aggregate method {expr.Method:g} not supported"),
+                    queryIn = queryIn.SelectRaw($"COUNT(1) AS {_compiler.WrapValue(expr.Alias)}");
+                    continue;
+                }
+
+                var argument = SqlExpressionTranslator.Translate(expr.Expression, columnNameResolver);
+                var aggregate = expr.Method switch
+                {
+                    AggregationMethod.Sum or AggregationMethod.Min or AggregationMethod.Max => $"{expr.Method:g}({argument.Sql})",
+                    AggregationMethod.Average => $"AVG({argument.Sql})",
+                    AggregationMethod.CountDistinct => $"COUNT(DISTINCT {argument.Sql})",
+                    AggregationMethod.VirtualPropertyCount or AggregationMethod.Custom or _ => throw new NotSupportedException($"Aggregate method {expr.Method:g} not supported"),
                 };
+                queryIn = queryIn.SelectRaw($"{aggregate} AS {_compiler.WrapValue(expr.Alias)}", [.. argument.Bindings]);
             }
         }
 
@@ -112,61 +106,18 @@ public class ApplyClauseBuilder(Compiler compiler, ColumnNameResolver columnName
         return queryIn;
     }
 
-    // MySQL has YEAR() through MINUTE(); SQL Server lacks HOUR() and MINUTE(); PostgreSQL and SQLite need their own forms.
-    private string DatePart(string part, string column) => _compiler.EngineCode switch
-    {
-        EngineCodes.SqlServer when part.ToUpperInvariant() is "HOUR" or "MINUTE" => $"DATEPART({part.ToUpperInvariant()}, {column})",
-        EngineCodes.SqlServer or EngineCodes.MySql => $"{part}({column})",
-        EngineCodes.PostgreSql => $"CAST(EXTRACT({part.ToUpperInvariant()} FROM {column}) AS INTEGER)",
-        EngineCodes.Sqlite => $"CAST(strftime('{SqliteFormats[part.ToUpperInvariant()]}', {column}) AS INTEGER)",
-        _ => throw new NotSupportedException($"compute({part}) is not supported for the {_compiler.EngineCode} compiler"),
-    };
-
-    private static readonly Dictionary<string, string> SqliteFormats = new()
-    {
-        ["YEAR"] = "%Y",
-        ["MONTH"] = "%m",
-        ["DAY"] = "%d",
-        ["HOUR"] = "%H",
-        ["MINUTE"] = "%M",
-    };
-
     private Query Visit(Query queryIn, ComputeTransformationNode nodeIn)
     {
         queryIn = queryIn.SelectRaw("*");
         foreach (var computeExpression in nodeIn.Expressions)
         {
-            if (computeExpression.Expression is SingleValueFunctionCallNode se)
-            {
-                switch (se.Name.ToUpperInvariant())
-                {
-                    case "YEAR":
-                    case "MONTH":
-                    case "DAY":
-                    case "HOUR":
-                    case "MINUTE":
-                        var pr = se.Parameters.Single();
-                        var columnName = columnNameResolver.GetColumnName(pr, true);
-                        queryIn = queryIn.SelectRaw($"{DatePart(se.Name, columnName)} as {computeExpression.Alias}");
-                        break;
-                    default:
-                        throw new NotSupportedException($"Aggregate method {se.Name} not supported");
-                }
-            }
-            else
-            {
-                throw new NotSupportedException($"Compute expression {computeExpression.Expression.GetType().Name} not supported");
-            }
+            var expression = SqlExpressionTranslator.Translate(computeExpression.Expression, columnNameResolver);
+            queryIn = queryIn.SelectRaw($"{expression.Sql} AS {_compiler.WrapValue(computeExpression.Alias)}", [.. expression.Bindings]);
         }
-
 
         return queryIn;
     }
 
-    private Query Visit(Query queryIn, FilterTransformationNode nodeIn, bool tryToParseDates)
-    {
-        var filterClause = nodeIn.FilterClause.Expression;
-        var filterClauseBuilder = new FilterClauseBuilder(queryIn, tryToParseDates, columnNameResolver);
-        return filterClause.Accept(filterClauseBuilder);
-    }
+    private Query Visit(Query queryIn, FilterTransformationNode nodeIn, bool tryToParseDates) =>
+        FilterClauseBuilder.Build(queryIn, nodeIn.FilterClause.Expression, tryToParseDates, columnNameResolver);
 }

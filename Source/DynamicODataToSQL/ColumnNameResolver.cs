@@ -14,6 +14,51 @@ public class ColumnNameResolver(Compiler compiler, string tableName, IEdmModel m
 {
     private IEdmEntityType EntityType { get; } = model.EntityContainer.FindEntitySet(tableName).EntityType;
 
+    internal Compiler Compiler => compiler;
+
+    private Dictionary<string, SqlExpression> ComputedColumns { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    internal void AddComputedColumns(ComputeClause computeClause)
+    {
+        var items = computeClause.ComputedItems.ToArray();
+        // Reserve aliases to reject references between them.
+        foreach (var item in items)
+        {
+            if (!ComputedColumns.TryAdd(item.Alias, null))
+            {
+                throw new NotSupportedException($"Computed column '{item.Alias}' is defined more than once");
+            }
+        }
+
+        var expressions = items.Select(i => SqlExpressionTranslator.Translate(i.Expression, this)).ToArray();
+        for (var i = 0; i < items.Length; i++)
+        {
+            ComputedColumns[items[i].Alias] = expressions[i];
+        }
+    }
+
+    internal IEnumerable<string> ComputedColumnNames => ComputedColumns.Keys;
+
+    internal bool TryGetComputedColumn(string name, out SqlExpression expression) =>
+        ComputedColumns.TryGetValue(name, out expression) && expression is null
+            ? throw new NotSupportedException($"Computed column '{name}' cannot be used inside $compute")
+            : expression is not null;
+
+    internal bool TryGetComputedColumn(QueryNode node, out SqlExpression expression)
+    {
+        expression = null;
+        return SqlExpressionTranslator.Unwrap(node) switch
+        {
+            SingleValuePropertyAccessNode { Source: not SingleNavigationNode } property => TryGetComputedColumn(property.Property.Name, out expression),
+            SingleValueOpenPropertyAccessNode { Source: not SingleNavigationNode } property => TryGetComputedColumn(property.Name, out expression),
+            _ => false,
+        };
+    }
+
+    internal bool IsColumn(QueryNode node) =>
+        SqlExpressionTranslator.Unwrap(node) is SingleValuePropertyAccessNode or SingleValueOpenPropertyAccessNode
+        && !TryGetComputedColumn(node, out _);
+
     public HashSet<IEdmNavigationProperty> NavigationProperties { get; } = [];
 
     /// <param name="wrap">if true returned value will be wrapped in opening and closing column identifier</param>
@@ -61,7 +106,8 @@ public class ColumnNameResolver(Compiler compiler, string tableName, IEdmModel m
         column = DecodeColumnName(column);
         if (wrap)
         {
-            table = compiler.WrapValue(table);
+            // Quote each schema part separately.
+            table = string.Join('.', table.Split('.').Select(compiler.WrapValue));
             column = compiler.WrapValue(column);
         }
 

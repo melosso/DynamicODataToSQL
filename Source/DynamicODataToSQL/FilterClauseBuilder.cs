@@ -8,6 +8,7 @@ using System.Linq;
 using Microsoft.OData.UriParser;
 
 using SqlKata;
+using SqlKata.Compilers;
 
 /// <summary>
 /// FilterClauseBuilder
@@ -22,6 +23,19 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
     private Query _query = query;
     private readonly bool _tryToParseDates = tryToParseDates;
 
+    internal static Query Build(Query query, QueryNode expression, bool tryToParseDates, ColumnNameResolver columnNameResolver)
+    {
+        try
+        {
+            return expression.Accept(new FilterClauseBuilder(query, tryToParseDates, columnNameResolver));
+        }
+        catch (NotImplementedException ex)
+        {
+            // QueryNodeVisitor throws this for unsupported nodes.
+            throw new NotSupportedException("$filter supports comparisons, 'in', 'contains', 'startswith' and 'endswith', combined with 'and', 'or' and 'not'", ex);
+        }
+    }
+
     /// <inheritdoc/>
     public override Query Visit(InNode nodeIn)
     {
@@ -30,8 +44,16 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
             throw new NotSupportedException("Non constant collection nodes are not supported by 'in' logical operator");
         }
 
-        var leftColumnName = columnNameResolver.GetColumnName(nodeIn.Left);
         var rightValues = GetCollectionConstantValues(nodeIn.Right as CollectionConstantNode);
+        if (!columnNameResolver.IsColumn(nodeIn.Left))
+        {
+            var values = rightValues.ToArray();
+            return values.Length == 0
+                ? throw new NotSupportedException("'in' requires at least one value")
+                : WhereExpression(nodeIn.Left, $"IN ({string.Join(", ", values.Select(_ => "?"))})", values);
+        }
+
+        var leftColumnName = columnNameResolver.GetColumnName(nodeIn.Left);
 
         return _query.WhereIn(leftColumnName, rightValues);
     }
@@ -39,16 +61,8 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
     /// <inheritdoc/>
     public override Query Visit(BinaryOperatorNode nodeIn)
     {
-        var left = nodeIn.Left;
-        if (left.Kind == QueryNodeKind.Convert)
-        {
-            left = (left as ConvertNode).Source;
-        }
-        var right = nodeIn.Right;
-        if (right.Kind == QueryNodeKind.Convert)
-        {
-            right = (right as ConvertNode).Source;
-        }
+        var left = SqlExpressionTranslator.Unwrap(nodeIn.Left);
+        var right = SqlExpressionTranslator.Unwrap(nodeIn.Right);
 
         switch (nodeIn.OperatorKind)
         {
@@ -82,16 +96,21 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
                 }
 
                 var op = GetOperatorString(operatorKind);
-                if (right.Kind == QueryNodeKind.Constant)
+                if (right.Kind == QueryNodeKind.Constant && left is SingleValueFunctionCallNode function)
                 {
-                    var value = GetConstantValue(right);
-                    _query = left.Kind == QueryNodeKind.SingleValueFunctionCall
-                        ? ApplyFunction(_query, (SingleValueFunctionCallNode)left, op, value)
-                        : _query.Where(columnNameResolver.GetColumnName(left), op, value);
+                    _query = ApplyFunction(_query, function, op, (ConstantNode)right);
+                }
+                else if (right.Kind == QueryNodeKind.Constant && columnNameResolver.IsColumn(left))
+                {
+                    _query = _query.Where(columnNameResolver.GetColumnName(left), op, GetConstantValue(right));
+                }
+                else if (columnNameResolver.IsColumn(left) && columnNameResolver.IsColumn(right))
+                {
+                    _query = _query.WhereColumns(columnNameResolver.GetColumnName(left), op, columnNameResolver.GetColumnName(right));
                 }
                 else
                 {
-                    _query = _query.WhereColumns(columnNameResolver.GetColumnName(left), op, columnNameResolver.GetColumnName(right));
+                    _query = CompareExpressions(_query, left, op, right);
                 }
                 break;
 
@@ -115,21 +134,32 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
 
         var nodes = nodeIn.Parameters.ToArray();
 
+        if (nodes.Length == 2 && !IsColumnOrCasedColumn(nodes[0]) && nodeIn.Name.ToUpperInvariant() is "CONTAINS" or "ENDSWITH" or "STARTSWITH")
+        {
+            var text = SqlExpressionTranslator.MatchCase(nodes[0], GetText(nodes[1]));
+            return WhereExpression(nodes[0], "LIKE ?", nodeIn.Name.ToUpperInvariant() switch
+            {
+                "CONTAINS" => $"%{text}%",
+                "ENDSWITH" => $"%{text}",
+                _ => $"{text}%",
+            });
+        }
+
         var (caseSensitive, columnName) = ResolveFunctionColumn(nodes);
 
         switch (nodeIn.Name.ToLowerInvariant())
         {
             case "contains":
-                return _query.WhereContains(columnName, (string)GetConstantValue(nodes[1]), caseSensitive);
+                return _query.WhereContains(columnName, GetText(nodes[1]), caseSensitive);
 
             case "endswith":
-                return _query.WhereEnds(columnName, (string)GetConstantValue(nodes[1]), caseSensitive);
+                return _query.WhereEnds(columnName, GetText(nodes[1]), caseSensitive);
 
             case "startswith":
-                return _query.WhereStarts(columnName, (string)GetConstantValue(nodes[1]), caseSensitive);
+                return _query.WhereStarts(columnName, GetText(nodes[1]), caseSensitive);
 
             case "matchespattern":
-                var value = ((string)GetConstantValue(nodes[1]))
+                var value = GetText(nodes[1])
                     .Replace(".*", "%");
 
                 if (value.StartsWith("%5E", StringComparison.InvariantCulture))
@@ -164,7 +194,10 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
 
         // operand emits one clause or throws
         var clauses = _query.GetComponents("where").Count;
-        var negated = nodeIn.Operand.Accept(new FilterClauseBuilder(_query.Not(), _tryToParseDates, columnNameResolver));
+        // Group comparisons so SqlKata keeps the NOT.
+        var negated = nodeIn.Operand is BinaryOperatorNode { OperatorKind: not (BinaryOperatorKind.And or BinaryOperatorKind.Or) }
+            ? _query.Not().Where(q => nodeIn.Operand.Accept(new FilterClauseBuilder(q, _tryToParseDates, columnNameResolver)))
+            : nodeIn.Operand.Accept(new FilterClauseBuilder(_query.Not(), _tryToParseDates, columnNameResolver));
         if (negated.GetComponents("where").Count != clauses + 1)
         {
             throw new NotSupportedException("The operand of 'not' is not supported in $filter");
@@ -173,45 +206,75 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
         return _query = negated;
     }
 
-    private Query ApplyFunction(Query query, SingleValueFunctionCallNode leftNode, string operand, object rightValue)
+    private Query ApplyFunction(Query query, SingleValueFunctionCallNode leftNode, string operand, ConstantNode rightNode)
     {
         var nodes = leftNode.Parameters.ToArray();
-        var (caseSensitive, columnName) = ResolveFunctionColumn(nodes);
         switch (leftNode.Name.ToUpperInvariant())
         {
-            case "YEAR":
-            case "MONTH":
-            case "DAY":
-            case "HOUR":
-            case "MINUTE":
-                query = query.WhereDatePart(leftNode.Name, columnName, operand, rightValue);
+            // Avoid SqlKata comparing SQLite date parts as text.
+            case "YEAR" or "MONTH" or "DAY" or "HOUR" or "MINUTE"
+                when columnNameResolver.IsColumn(nodes[0]) && columnNameResolver.Compiler.EngineCode != EngineCodes.Sqlite:
+                query = query.WhereDatePart(leftNode.Name, columnNameResolver.GetColumnName(nodes[0]), operand, GetConstantValue(rightNode));
                 break;
-            case "DATE":
-                query = query.WhereDate(columnName, operand, rightValue);
+            case "DATE" when columnNameResolver.IsColumn(nodes[0]):
+                query = query.WhereDate(columnNameResolver.GetColumnName(nodes[0]), operand, GetConstantValue(rightNode));
                 break;
-            case "TIME":
-                query = query.WhereTime(columnName, operand, rightValue);
+            case "TIME" when columnNameResolver.IsColumn(nodes[0]):
+                query = query.WhereTime(columnNameResolver.GetColumnName(nodes[0]), operand, GetConstantValue(rightNode));
                 break;
-            case "TOUPPER":
-            case "TOLOWER":
-                query = query.WhereLike(columnName, rightValue, false);
-                break;
-            case "INDEXOF":
-                if (rightValue.Equals(-1))
-                {
-                    query = query.WhereNotContains(columnName, (string)GetConstantValue(nodes[1]), caseSensitive);
-                }
-                else
-                {
-                    query = query.WhereContains(columnName, (string)GetConstantValue(nodes[1]), caseSensitive);
-                }
+            case "INDEXOF" when rightNode.Value is -1 && operand is "=" or "<>" && IsColumnOrCasedColumn(nodes[0]):
+                var (caseSensitive, columnName) = ResolveFunctionColumn(nodes);
+                query = operand == "="
+                    ? query.WhereNotContains(columnName, GetText(nodes[1]), caseSensitive)
+                    : query.WhereContains(columnName, GetText(nodes[1]), caseSensitive);
                 break;
             default:
-                throw new NotSupportedException($"Function '{leftNode.Name}' is not supported in a $filter comparison");
+                query = CompareExpressions(query, leftNode, operand, rightNode);
+                break;
         }
 
         return query;
     }
+
+    private Query CompareExpressions(Query query, QueryNode leftNode, string operand, QueryNode rightNode)
+    {
+        var left = SqlExpressionTranslator.Translate(leftNode, columnNameResolver);
+        if (left.HasColumn && rightNode is ConstantNode { Value: null })
+        {
+            return operand switch
+            {
+                "=" => query.WhereRaw($"{left.Sql} IS NULL", [.. left.Bindings]),
+                "<>" => query.WhereRaw($"{left.Sql} IS NOT NULL", [.. left.Bindings]),
+                _ => throw new NotSupportedException("'null' supports the operators 'eq' and 'ne'"),
+            };
+        }
+
+        var right = rightNode is ConstantNode { Value: string text }
+            ? new SqlExpression("?", [SqlExpressionTranslator.MatchCase(leftNode, text)], false)
+            : SqlExpressionTranslator.Translate(rightNode, columnNameResolver);
+        return left.HasColumn || right.HasColumn
+            ? query.WhereRaw($"{left.Sql} {operand} {right.Sql}", [.. left.Bindings, .. right.Bindings])
+            : throw new NotSupportedException("A $filter comparison must reference a column");
+    }
+
+    // Group the raw condition so NOT applies.
+    private Query WhereExpression(QueryNode node, string condition, params object[] values)
+    {
+        var expression = SqlExpressionTranslator.Translate(node, columnNameResolver);
+        return expression.HasColumn
+            ? _query.Where(q => q.WhereRaw($"{expression.Sql} {condition}", [.. expression.Bindings, .. values]))
+            : throw new NotSupportedException("A $filter predicate must reference a column");
+    }
+
+    private bool IsColumnOrCasedColumn(QueryNode node) =>
+        columnNameResolver.IsColumn(node)
+        || (SqlExpressionTranslator.Unwrap(node) is SingleValueFunctionCallNode function
+            && function.Name.ToUpperInvariant() is "TOUPPER" or "TOLOWER"
+            && columnNameResolver.IsColumn(function.Parameters.First()));
+
+    private static string GetText(QueryNode node) => SqlExpressionTranslator.Unwrap(node) is ConstantNode { Value: string text }
+        ? text
+        : throw new NotSupportedException("A $filter function argument must be a string literal");
 
     // tolower or toupper means case insensitive
     private (bool CaseSensitive, string ColumnName) ResolveFunctionColumn(QueryNode[] nodes)
@@ -255,18 +318,8 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
 
                 return text;
             }
-            else if (value is DateOnly date)
-            {
-                return date.ToDateTime(TimeOnly.MinValue);
-            }
-            else if (value is TimeOnly timeOfDay)
-            {
-                return timeOfDay.ToTimeSpan();
-            }
-            else
-            {
-                return value;
-            }
+
+            return SqlExpressionTranslator.ToParameterValue(value);
         }
         else if (node.Kind == QueryNodeKind.CollectionConstant)
         {

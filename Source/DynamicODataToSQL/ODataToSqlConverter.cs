@@ -2,6 +2,7 @@ namespace DynamicODataToSQL;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 using DynamicODataToSQL.Interfaces;
 
@@ -99,7 +100,13 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
     {
         var (parser, model) = GetParser(modelName, odataQuery);
 
+        if (parser.ParseSearch() is not null || parser.ParseSkipToken() is not null || parser.ParseDeltaToken() is not null)
+        {
+            throw new NotSupportedException("The query options $search, $skiptoken and $deltatoken are not supported");
+        }
+
         var applyClause = parser.ParseApply();
+        var computeClause = parser.ParseCompute();
         var filterClause = parser.ParseFilter();
         var top = parser.ParseTop();
         var skip = parser.ParseSkip();
@@ -112,15 +119,20 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         if (applyClause != null)
         {
             query = new ApplyClauseBuilder(_sqlCompiler, columnNameResolver).BuildApplyClause(query, applyClause, tryToParseDates);
-            if (filterClause != null || selectClause != null)
+            if (filterClause != null || selectClause != null || computeClause != null)
             {
                 query = new Query().From(query, "apply");
             }
         }
 
+        if (computeClause != null)
+        {
+            columnNameResolver.AddComputedColumns(computeClause);
+        }
+
         if (filterClause != null)
         {
-            query = filterClause.Expression.Accept(new FilterClauseBuilder(query, tryToParseDates, columnNameResolver));
+            query = FilterClauseBuilder.Build(query, filterClause.Expression, tryToParseDates, columnNameResolver);
         }
 
         if (count)
@@ -150,6 +162,10 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
             {
                 query = BuildSelectClause(query, selectClause, columnNameResolver);
             }
+            else if (computeClause != null)
+            {
+                query = SelectComputedColumns(query.Select(columnNameResolver.GetColumnName("*")), columnNameResolver);
+            }
 
             query = new JoinClauseBuilder(columnNameResolver.NavigationProperties).BuildJoinClause(query, model, modelName);
         }
@@ -176,19 +192,27 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
 
     private static Query BuildOrderByClause(Query query, OrderByClause orderbyClause, ColumnNameResolver columnNameResolver)
     {
+        var terms = new HashSet<string>();
         while (orderbyClause != null)
         {
             var direction = orderbyClause.Direction;
-            var expressionName = columnNameResolver.GetColumnName(orderbyClause.Expression);
-            if (expressionName is not null)
+            var expression = SqlExpressionTranslator.Translate(orderbyClause.Expression, columnNameResolver);
+            if (!expression.HasColumn)
             {
-                if (direction == OrderByDirection.Ascending)
+                throw new NotSupportedException("An $orderby expression must reference a column");
+            }
+
+            // Skip repeated terms: SQL Server rejects them.
+            if (expression.Bindings.Count > 0 || terms.Add(expression.Sql))
+            {
+                if (columnNameResolver.IsColumn(orderbyClause.Expression))
                 {
-                    query = query.OrderBy(expressionName);
+                    var column = columnNameResolver.GetColumnName(orderbyClause.Expression);
+                    query = direction == OrderByDirection.Ascending ? query.OrderBy(column) : query.OrderByDesc(column);
                 }
                 else
                 {
-                    query = query.OrderByDesc(expressionName);
+                    query = query.OrderByRaw(direction == OrderByDirection.Ascending ? expression.Sql : $"{expression.Sql} DESC", [.. expression.Bindings]);
                 }
             }
 
@@ -198,6 +222,14 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         return query;
     }
 
+    private static Query SelectComputedColumns(Query query, ColumnNameResolver columnNameResolver) =>
+        columnNameResolver.ComputedColumnNames.Aggregate(query, (q, name) => SelectComputedColumn(q, name, columnNameResolver));
+
+    private static Query SelectComputedColumn(Query query, string name, ColumnNameResolver columnNameResolver) =>
+        columnNameResolver.TryGetComputedColumn(name, out var expression)
+            ? query.SelectRaw($"{expression.Sql} AS {columnNameResolver.Compiler.WrapValue(name)}", [.. expression.Bindings])
+            : throw new InvalidOperationException($"'{name}' is not a computed column.");
+
     private static Query BuildSelectClause(Query query, SelectExpandClause selectClause, ColumnNameResolver columnNameResolver)
     {
         if (selectClause.AllSelected)
@@ -206,17 +238,37 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
             {
                 query = query.Select(property);
             }
+
+            query = SelectComputedColumns(query, columnNameResolver);
         }
         // If AllSelected is true, then only EXPAND clauses will be in this collection so we don't need to worry about duplicate selections.
         foreach (var selectItem in selectClause.SelectedItems)
         {
-            if (selectItem is PathSelectItem path)
+            if (selectItem is WildcardSelectItem)
+            {
+                query = SelectComputedColumns(query.Select(columnNameResolver.GetColumnName("*")), columnNameResolver);
+            }
+            else if (selectItem is PathSelectItem computedPath && columnNameResolver.TryGetComputedColumn(computedPath.SelectedPath.FirstSegment.Identifier, out _))
+            {
+                query = SelectComputedColumn(query, computedPath.SelectedPath.FirstSegment.Identifier, columnNameResolver);
+            }
+            else if (selectItem is PathSelectItem path)
             {
                 var property = columnNameResolver.GetColumnName(path.SelectedPath.FirstSegment.Identifier);
                 query = query.Select(property);
             }
             else if (selectItem is ExpandedNavigationSelectItem expanded)
             {
+                if (expanded is not
+                    {
+                        FilterOption: null, OrderByOption: null, TopOption: null, SkipOption: null, CountOption: null,
+                        SearchOption: null, LevelsOption: null, ComputeOption: null, ApplyOption: null
+                    }
+                    || expanded.SelectAndExpand.SelectedItems.Any(i => i is not PathSelectItem))
+                {
+                    throw new NotSupportedException("$expand supports $select with column names as its only nested option");
+                }
+
                 if (expanded.SelectAndExpand.AllSelected)
                 {
                     foreach (var property in columnNameResolver.GetColumnNames(expanded.NavigationSource.Name))
