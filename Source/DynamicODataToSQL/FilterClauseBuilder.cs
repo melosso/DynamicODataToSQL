@@ -132,51 +132,40 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
     {
         ArgumentNullException.ThrowIfNull(nodeIn);
 
-        var nodes = nodeIn.Parameters.ToArray();
-
-        if (nodes.Length == 2 && !IsColumnOrCasedColumn(nodes[0]) && nodeIn.Name.ToUpperInvariant() is "CONTAINS" or "ENDSWITH" or "STARTSWITH")
+        var name = nodeIn.Name.ToUpperInvariant();
+        if (name is not ("CONTAINS" or "ENDSWITH" or "STARTSWITH" or "MATCHESPATTERN"))
         {
-            var text = SqlExpressionTranslator.MatchCase(nodes[0], GetText(nodes[1]));
-            return WhereExpression(nodes[0], "LIKE ?", nodeIn.Name.ToUpperInvariant() switch
+            throw new NotSupportedException($"Function '{nodeIn.Name}' is not supported as a $filter predicate");
+        }
+
+        var nodes = nodeIn.Parameters.ToArray();
+        var text = GetText(nodes[1]);
+        var (value, escape) = EscapeLike(name == "MATCHESPATTERN" ? TrimAnchors(text) : text);
+        if (name == "MATCHESPATTERN")
+        {
+            value = value.Replace(".*", "%");
+        }
+
+        if (!IsColumnOrCasedColumn(nodes[0]))
+        {
+            value = SqlExpressionTranslator.MatchCase(nodes[0], value);
+            return WhereExpression(nodes[0], escape is null ? "LIKE ?" : $"LIKE ? ESCAPE '{escape}'", name switch
             {
-                "CONTAINS" => $"%{text}%",
-                "ENDSWITH" => $"%{text}",
-                _ => $"{text}%",
+                "CONTAINS" => $"%{value}%",
+                "ENDSWITH" => $"%{value}",
+                "STARTSWITH" => $"{value}%",
+                _ => value,
             });
         }
 
         var (caseSensitive, columnName) = ResolveFunctionColumn(nodes);
-
-        switch (nodeIn.Name.ToLowerInvariant())
+        return name switch
         {
-            case "contains":
-                return _query.WhereContains(columnName, GetText(nodes[1]), caseSensitive);
-
-            case "endswith":
-                return _query.WhereEnds(columnName, GetText(nodes[1]), caseSensitive);
-
-            case "startswith":
-                return _query.WhereStarts(columnName, GetText(nodes[1]), caseSensitive);
-
-            case "matchespattern":
-                var value = GetText(nodes[1])
-                    .Replace(".*", "%");
-
-                if (value.StartsWith("%5E", StringComparison.InvariantCulture))
-                {
-                    value = value.Replace("%5E", "");
-                }
-
-                if (value[^1] == '$')
-                {
-                    value = value[..^1];
-                }
-
-                return _query.WhereLike(columnName, value, caseSensitive);
-
-            default:
-                throw new NotSupportedException($"Function '{nodeIn.Name}' is not supported as a $filter predicate");
-        }
+            "CONTAINS" => _query.WhereContains(columnName, value, caseSensitive, escape),
+            "ENDSWITH" => _query.WhereEnds(columnName, value, caseSensitive, escape),
+            "STARTSWITH" => _query.WhereStarts(columnName, value, caseSensitive, escape),
+            _ => _query.WhereLike(columnName, value, caseSensitive, escape),
+        };
     }
 
     /// <inheritdoc/>
@@ -224,9 +213,10 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
                 break;
             case "INDEXOF" when rightNode.Value is -1 && operand is "=" or "<>" && IsColumnOrCasedColumn(nodes[0]):
                 var (caseSensitive, columnName) = ResolveFunctionColumn(nodes);
+                var (value, escape) = EscapeLike(GetText(nodes[1]));
                 query = operand == "="
-                    ? query.WhereNotContains(columnName, GetText(nodes[1]), caseSensitive)
-                    : query.WhereContains(columnName, GetText(nodes[1]), caseSensitive);
+                    ? query.WhereNotContains(columnName, value, caseSensitive, escape)
+                    : query.WhereContains(columnName, value, caseSensitive, escape);
                 break;
             default:
                 query = CompareExpressions(query, leftNode, operand, rightNode);
@@ -250,7 +240,7 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
         }
 
         var right = rightNode is ConstantNode { Value: string text }
-            ? new SqlExpression("?", [SqlExpressionTranslator.MatchCase(leftNode, text)], false)
+            ? new SqlExpression("?", [columnNameResolver.IsProperty(leftNode) ? GetConstantValue(rightNode) : SqlExpressionTranslator.MatchCase(leftNode, text)], false)
             : SqlExpressionTranslator.Translate(rightNode, columnNameResolver);
         return left.HasColumn || right.HasColumn
             ? query.WhereRaw($"{left.Sql} {operand} {right.Sql}", [.. left.Bindings, .. right.Bindings])
@@ -275,6 +265,25 @@ public class FilterClauseBuilder(Query query, bool tryToParseDates, ColumnNameRe
     private static string GetText(QueryNode node) => SqlExpressionTranslator.Unwrap(node) is ConstantNode { Value: string text }
         ? text
         : throw new NotSupportedException("A $filter function argument must be a string literal");
+
+    private (string Value, string Escape) EscapeLike(string text)
+    {
+        // Include backslash: MySQL and PostgreSQL escape with it.
+        if (text.IndexOfAny(['%', '_', '[', '\\']) < 0)
+        {
+            return (text, null);
+        }
+
+        var value = text.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
+        // Escape only on SQL Server: Oracle rejects it.
+        return (columnNameResolver.Compiler.EngineCode == EngineCodes.SqlServer ? value.Replace("[", "![") : value, "!");
+    }
+
+    private static string TrimAnchors(string pattern)
+    {
+        var start = pattern.StartsWith('^') ? 1 : pattern.StartsWith("%5E", StringComparison.OrdinalIgnoreCase) ? 3 : 0;
+        return pattern[start..(pattern.Length > start && pattern.EndsWith('$') ? ^1 : ^0)];
+    }
 
     // tolower or toupper means case insensitive
     private (bool CaseSensitive, string ColumnName) ResolveFunctionColumn(QueryNode[] nodes)

@@ -80,7 +80,7 @@ The table lists the OData syntax that the library converts to SQL.
 | Query options | `select`, `filter`, `expand`, `compute`, `orderby`, `top`, `skip`, `apply` | `search`, `skiptoken`, `deltatoken` |
 | Logical operators | `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `and`, `or`, `not`, `in`, `()` | `has`, `any`, `all` |
 | Arithmetic | `add`, `sub`, `mul`, `div`, `mod`, negation (`-`) | `divby` |
-| String functions | `contains`, `startswith`, `endswith`, `indexof`, `length`, `substring`, `concat`, `trim`, `tolower`, `toupper` | |
+| String functions | `contains`, `startswith`, `endswith`, `matchespattern`, `indexof`, `length`, `substring`, `concat`, `trim`, `tolower`, `toupper` | |
 | Date functions | `date`, `time`, `year`, `month`, `day`, `hour`, `minute`, `second`, `now` | |
 | Math functions | `round`, `floor`, `ceiling` | |
 | `apply` transformations | `filter`, `groupby`, `aggregate`, `compute` | `expand`, `concat`, `search`, `top`, `bottom` |
@@ -92,6 +92,9 @@ Syntax: [OData 4.01 URL conventions](http://docs.oasis-open.org/odata/odata/v4.0
 
 ### Behavior to know
 
+- **Rows are not limited by default.** Set `MaxTop` on the converter to limit the rows per query. The limit applies if `top` is missing or larger: `new ODataToSqlConverter(builder, compiler) { MaxTop = 1000 }`.
+- **Parameters are limited per database.** SQL Server accepts 2098, SQLite 32766 and other databases 65535. Larger queries, e.g. a long `in` list, throw `NotSupportedException`.
+- **Text search is literal.** `%`, `_` and `[` in `contains`, `startswith`, `endswith` and `matchespattern` match the character itself. `matchespattern` supports `.*` and the anchors `^` and `$`. The pattern matches the full value, with or without anchors.
 - **Column names are not validated.** An unknown column causes a database error. Callers can query every column of the table.
 - **Date strings are converted.** `Name eq '2022-11-30'` sends a `DateTime` parameter. Pass `tryToParseDates: false` to send the text.
 - **Boolean columns need a comparison.** Use `IsActive eq true`. `$filter=IsActive` throws `NotSupportedException`.
@@ -168,6 +171,8 @@ The query is converted to:
 ```sql
 SELECT [Country], Sum([Amount]) AS [Total], AVG([Amount]) AS [AvgAmt] FROM [Orders] GROUP BY [Country]
 ```
+
+After `apply`, the options `select`, `filter`, `compute` and `orderby` accept the columns of the `apply` result. Other columns throw `ODataException`.
 
 Transformations are separated by `/` and run from left to right. `aggregate` accepts expressions, e.g. `aggregate(Price mul Quantity with sum as Total)`.
 

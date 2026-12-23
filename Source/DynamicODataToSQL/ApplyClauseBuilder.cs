@@ -95,7 +95,7 @@ public class ApplyClauseBuilder(Compiler compiler, ColumnNameResolver columnName
         foreach (var groupByProperty in nodeIn.GroupingProperties)
         {
             var columnName = columnNameResolver.GetColumnName(groupByProperty.Expression);
-            queryIn = queryIn.Select(columnName).GroupBy(columnName);
+            queryIn = columnNameResolver.GroupBy(columnNameResolver.Select(queryIn, columnName), columnName);
         }
 
         if (nodeIn.ChildTransformations?.Kind == TransformationNodeKind.Aggregate)

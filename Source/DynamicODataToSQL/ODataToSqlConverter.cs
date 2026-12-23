@@ -6,6 +6,7 @@ using System.Linq;
 
 using DynamicODataToSQL.Interfaces;
 
+using Microsoft.OData;
 using Microsoft.OData.Edm;
 using Microsoft.OData.UriParser;
 
@@ -25,6 +26,23 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
     private readonly IEdmModelBuilder _edmModelBuilder = edmModelBuilder ?? throw new ArgumentNullException(nameof(edmModelBuilder));
     private readonly Compiler _sqlCompiler = sqlCompiler ?? throw new ArgumentNullException(nameof(sqlCompiler));
 
+    /// <summary>
+    /// Maximum number of rows per query. Applies when $top is missing or larger. Unlimited by default.
+    /// </summary>
+    public int? MaxTop
+    {
+        get;
+        init
+        {
+            if (value is { } maxTop)
+            {
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTop, nameof(MaxTop));
+            }
+
+            field = value;
+        }
+    }
+
     /// <inheritdoc/>
     public (string, IDictionary<string, object>) ConvertToSQL(
         string tableName,
@@ -39,7 +57,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         string tableName,
         IDictionary<string, string> odataQuery,
         bool count = false,
-        bool tryToParseDates = true) => BuildSqlKataQuery(tableName, odataQuery, count, tryToParseDates);
+        bool tryToParseDates = true) => EnsureCompilable(BuildSqlKataQuery(tableName, odataQuery, count, tryToParseDates));
 
 
 
@@ -57,7 +75,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         string rawSql,
         IDictionary<string, string> odataQuery,
         bool count = false,
-        bool tryToParseDates = true) => BuildSqlKataQueryFromRawSql(rawSql, odataQuery, count, tryToParseDates);
+        bool tryToParseDates = true) => EnsureCompilable(BuildSqlKataQueryFromRawSql(rawSql, odataQuery, count, tryToParseDates));
 
 
     private Query BuildSqlKataQueryFromRawSql(
@@ -105,13 +123,13 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
             throw new NotSupportedException("The query options $search, $skiptoken and $deltatoken are not supported");
         }
 
-        var applyClause = parser.ParseApply();
-        var computeClause = parser.ParseCompute();
+        var applyClause = Parse(parser.ParseApply);
+        var computeClause = Parse(parser.ParseCompute);
         var filterClause = parser.ParseFilter();
-        var top = parser.ParseTop();
+        var top = parser.ParseTop() ?? MaxTop;
         var skip = parser.ParseSkip();
         var orderbyClause = parser.ParseOrderBy();
-        var selectClause = parser.ParseSelectAndExpand();
+        var selectClause = Parse(parser.ParseSelectAndExpand);
 
         var useNamespacing = allowNavigationProperties && applyClause == null;
         var columnNameResolver = new ColumnNameResolver(_sqlCompiler, modelName, model, useNamespacing);
@@ -119,7 +137,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         if (applyClause != null)
         {
             query = new ApplyClauseBuilder(_sqlCompiler, columnNameResolver).BuildApplyClause(query, applyClause, tryToParseDates);
-            if (filterClause != null || selectClause != null || computeClause != null)
+            if (filterClause != null || selectClause != null || computeClause != null || (top == 0 && !count))
             {
                 query = new Query().From(query, "apply");
             }
@@ -143,14 +161,19 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         }
         else
         {
-            if (top.HasValue)
+            if (top == 0)
             {
-                query = query.Take(Convert.ToInt32(top.Value));
+                // SqlKata ignores a zero limit.
+                query = query.WhereRaw("1 = 0");
+            }
+            else if (top.HasValue)
+            {
+                query = query.Take((int)Math.Min(top.Value, MaxTop ?? int.MaxValue));
             }
 
             if (skip.HasValue)
             {
-                query = query.Skip(Convert.ToInt32(skip.Value));
+                query = query.Offset(skip.Value);
             }
 
             if (orderbyClause != null)
@@ -172,6 +195,20 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
 
         return query;
     }
+
+    // The parser throws this for malformed input.
+    private static T Parse<T>(Func<T> parse)
+    {
+        try
+        {
+            return parse();
+        }
+        catch (ArgumentNullException ex)
+        {
+            throw new ODataException("The query options are malformed", ex);
+        }
+    }
+
     private (ODataQueryOptionParser, IEdmModel) GetParser(string name, IDictionary<string, string> odataQuery)
     {
         var result = _edmModelBuilder.BuildTableModel(name);
@@ -187,7 +224,22 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
     private (string, IDictionary<string, object>) CompileSqlKataQuery(Query query)
     {
         var sqlResult = _sqlCompiler.Compile(query);
-        return (sqlResult.Sql, sqlResult.NamedBindings);
+        var limit = _sqlCompiler.EngineCode switch
+        {
+            // Reserve two parameters for sp_executesql.
+            EngineCodes.SqlServer => 2098,
+            EngineCodes.Sqlite => 32766,
+            _ => 65535,
+        };
+        return sqlResult.NamedBindings.Count <= limit
+            ? (sqlResult.Sql, sqlResult.NamedBindings)
+            : throw new NotSupportedException($"The query has {sqlResult.NamedBindings.Count} parameters, the database supports {limit}");
+    }
+
+    private Query EnsureCompilable(Query query)
+    {
+        CompileSqlKataQuery(query);
+        return query;
     }
 
     private static Query BuildOrderByClause(Query query, OrderByClause orderbyClause, ColumnNameResolver columnNameResolver)
@@ -236,7 +288,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
         {
             foreach (var property in columnNameResolver.GetColumnNames())
             {
-                query = query.Select(property);
+                query = columnNameResolver.Select(query, property);
             }
 
             query = SelectComputedColumns(query, columnNameResolver);
@@ -255,7 +307,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
             else if (selectItem is PathSelectItem path)
             {
                 var property = columnNameResolver.GetColumnName(path.SelectedPath.FirstSegment.Identifier);
-                query = query.Select(property);
+                query = columnNameResolver.Select(query, property);
             }
             else if (selectItem is ExpandedNavigationSelectItem expanded)
             {
@@ -273,7 +325,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
                 {
                     foreach (var property in columnNameResolver.GetColumnNames(expanded.NavigationSource.Name))
                     {
-                        query = query.Select($"{property} AS {property}");
+                        query = query.SelectRaw($"{columnNameResolver.Quote(property)} AS {columnNameResolver.Compiler.WrapValue(property)}");
                     }
                 }
                 else
@@ -283,7 +335,7 @@ public class ODataToSqlConverter(IEdmModelBuilder edmModelBuilder, Compiler sqlC
                         if (expandedSelection is PathSelectItem expandedPath)
                         {
                             var property = columnNameResolver.GetColumnName(expanded.NavigationSource.Name, expandedPath.SelectedPath.FirstSegment.Identifier);
-                            query = query.Select($"{property} AS {property}");
+                            query = query.SelectRaw($"{columnNameResolver.Quote(property)} AS {columnNameResolver.Compiler.WrapValue(property)}");
                         }
                     }
                 }

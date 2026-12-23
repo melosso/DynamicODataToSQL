@@ -8,6 +8,7 @@ using System.Xml;
 using Microsoft.OData.Edm;
 using Microsoft.OData.UriParser;
 
+using SqlKata;
 using SqlKata.Compilers;
 
 public class ColumnNameResolver(Compiler compiler, string tableName, IEdmModel model, bool useNamespacing)
@@ -55,9 +56,24 @@ public class ColumnNameResolver(Compiler compiler, string tableName, IEdmModel m
         };
     }
 
-    internal bool IsColumn(QueryNode node) =>
+    internal bool IsProperty(QueryNode node) =>
         SqlExpressionTranslator.Unwrap(node) is SingleValuePropertyAccessNode or SingleValueOpenPropertyAccessNode
         && !TryGetComputedColumn(node, out _);
+
+    // Send alias-like names through raw expressions.
+    internal bool IsColumn(QueryNode node) =>
+        IsProperty(node) && !IsAliasLike(GetColumnName(SqlExpressionTranslator.Unwrap(node)));
+
+    internal Query Select(Query query, string column) =>
+        IsAliasLike(column) ? query.SelectRaw(Quote(column)) : query.Select(column);
+
+    internal Query GroupBy(Query query, string column) =>
+        IsAliasLike(column) ? query.GroupByRaw(Quote(column)) : query.GroupBy(column);
+
+    internal string Quote(string name) => string.Join('.', name.Split('.').Select(compiler.WrapValue));
+
+    // SqlKata splits these names into column and alias.
+    private static bool IsAliasLike(string name) => name.Contains(" as ", StringComparison.OrdinalIgnoreCase);
 
     public HashSet<IEdmNavigationProperty> NavigationProperties { get; } = [];
 
@@ -107,7 +123,7 @@ public class ColumnNameResolver(Compiler compiler, string tableName, IEdmModel m
         if (wrap)
         {
             // Quote each schema part separately.
-            table = string.Join('.', table.Split('.').Select(compiler.WrapValue));
+            table = Quote(table);
             column = compiler.WrapValue(column);
         }
 

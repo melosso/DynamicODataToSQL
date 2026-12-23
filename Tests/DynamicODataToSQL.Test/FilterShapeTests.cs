@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 
+using Microsoft.OData;
+
 using SqlKata.Compilers;
 
 using Xunit;
@@ -336,6 +338,141 @@ public class FilterShapeTests
         }
 
         Assert.Empty(failures);
+    }
+
+    [Theory]
+    [InlineData("filter", "{0} gt 'v'", "SELECT * FROM [Products] WHERE [Products].{1} > @p0", "v")]
+    [InlineData("filter", "{0} eq '2022-11-30'", "SELECT * FROM [Products] WHERE [Products].{1} = @p0", "2022-11-30T00:00:00Z")]
+    [InlineData("filter", "{0} eq null", "SELECT * FROM [Products] WHERE [Products].{1} IS NULL")]
+    [InlineData("filter", "{0} eq Name", "SELECT * FROM [Products] WHERE [Products].{1} = [Products].[Name]")]
+    [InlineData("filter", "not ({0} in ('a','b'))", "SELECT * FROM [Products] WHERE NOT ([Products].{1} IN (@p0, @p1))", "a", "b")]
+    [InlineData("filter", "contains({0},'v')", "SELECT * FROM [Products] WHERE ([Products].{1} LIKE @p0)", "%v%")]
+    [InlineData("filter", "contains(tolower({0}),'V')", "SELECT * FROM [Products] WHERE (LOWER([Products].{1}) LIKE @p0)", "%v%")]
+    [InlineData("filter", "matchespattern({0},'^v.*')", "SELECT * FROM [Products] WHERE ([Products].{1} LIKE @p0)", "v%")]
+    [InlineData("filter", "indexof({0},'v') eq -1", "SELECT * FROM [Products] WHERE (CHARINDEX(@p0, [Products].{1}) - 1) = @p1", "v", -1)]
+    [InlineData("filter", "year({0}) eq 2020", "SELECT * FROM [Products] WHERE year([Products].{1}) = @p0", 2020)]
+    [InlineData("orderby", "{0} desc", "SELECT * FROM [Products] ORDER BY [Products].{1} DESC")]
+    [InlineData("select", "{0}", "SELECT [Products].{1} FROM [Products]")]
+    [InlineData("apply", "groupby(({0}))", "SELECT {1} FROM [Products] GROUP BY {1}")]
+    public void ColumnNameWithAliasKeywordIsQuoted(string option, string odataFormat, string sqlFormat, params object[] expectedParams)
+    {
+        var (sql, parameters) = Convert(option, string.Format(CultureInfo.InvariantCulture, odataFormat, "Closed_x0020_As_x0020_of"));
+
+        Assert.Equal(string.Format(CultureInfo.InvariantCulture, sqlFormat, "", "[Closed As of]"), sql);
+        Assert.Equal(expectedParams, parameters.Values.Select(v => v is DateTime date ? date.ToString("yyyy-MM-ddTHH:mm:ssK", CultureInfo.InvariantCulture) : v));
+    }
+
+    [Theory]
+    [InlineData("Total", "SELECT [Total] FROM (SELECT Sum([Amount]) AS [Total] FROM [Orders]) AS [apply]")]
+    [InlineData("*", "SELECT * FROM (SELECT Sum([Amount]) AS [Total] FROM [Orders]) AS [apply]")]
+    public void SelectReadsApplyResult(string select, string expectedSql) =>
+        Assert.Equal(expectedSql, new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler)
+            .ConvertToSQL("Orders", new Dictionary<string, string> { ["apply"] = "aggregate(Amount with sum as Total)", ["select"] = select }).Item1);
+
+    [Fact]
+    public void SelectOfColumnRemovedByApplyThrows() =>
+        Assert.Throws<ODataException>(() => new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler)
+            .ConvertToSQL("Orders", new Dictionary<string, string> { ["apply"] = "aggregate(Amount with sum as Total)", ["select"] = "Country" }));
+
+    [Theory]
+    [InlineData("sqlsrv", 2098)]
+    [InlineData("sqlite", 32766)]
+    [InlineData("postgres", 65535)]
+    public void ParameterCountIsLimited(string engine, int limit)
+    {
+        var converter = new ODataToSqlConverter(new TestsEdmModelBuilder(), CompilerFor(engine));
+        static Dictionary<string, string> Query(int count) => new() { ["filter"] = $"Id in ({string.Join(",", Enumerable.Range(1, count))})" };
+
+        Assert.Equal(limit, converter.ConvertToSQL("Products", Query(limit)).Item2.Count);
+        Assert.Throws<NotSupportedException>(() => converter.ConvertToSQL("Products", Query(limit + 1)));
+        Assert.Throws<NotSupportedException>(() => converter.ConvertToSQLKataQuery("Products", Query(limit + 1)));
+        Assert.Throws<NotSupportedException>(() => converter.ConvertToSQLKataQueryFromRawSql("SELECT 1 AS Id", Query(limit + 1)));
+    }
+
+    [Theory]
+    [InlineData("", false, "SELECT * FROM [Products] WHERE 1 = 0")]
+    [InlineData("aggregate(Id with sum as T)", false, "SELECT * FROM (SELECT Sum([Id]) AS [T] FROM [Products]) AS [apply] WHERE 1 = 0")]
+    [InlineData("", true, "SELECT COUNT(*) AS [count] FROM [Products]")]
+    public void TopZeroReturnsNoRows(string apply, bool count, string expectedSql)
+    {
+        var options = new Dictionary<string, string> { ["top"] = "0" };
+        if (apply.Length > 0)
+        {
+            options["apply"] = apply;
+        }
+
+        Assert.Equal(expectedSql, new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler).ConvertToSQL("Products", options, count).Item1);
+    }
+
+    [Theory]
+    [InlineData(null, 100)]
+    [InlineData("5", 5)]
+    [InlineData("101", 100)]
+    [InlineData("99999999999", 100)]
+    public void MaxTopLimitsRows(string? top, int expectedTop)
+    {
+        var options = new Dictionary<string, string>();
+        if (top is not null)
+        {
+            options["top"] = top;
+        }
+
+        var (_, parameters) = new ODataToSqlConverter(new TestsEdmModelBuilder(), new SqliteCompiler()) { MaxTop = 100 }.ConvertToSQL("Products", options);
+
+        Assert.Equal(expectedTop, Assert.Single(parameters).Value);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveMaxTopThrows(int maxTop) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ODataToSqlConverter(new TestsEdmModelBuilder(), Compiler) { MaxTop = maxTop });
+
+    [Theory]
+    [InlineData("contains(Name,'50%')", "[Products].[Name] like @p0 ESCAPE '!'", "%50!%%")]
+    [InlineData("startswith(Name,'a_b')", "[Products].[Name] like @p0 ESCAPE '!'", "a!_b%")]
+    [InlineData("endswith(Name,'[a]!')", "[Products].[Name] like @p0 ESCAPE '!'", "%![a]!!")]
+    [InlineData("contains(Name,'a!')", "[Products].[Name] like @p0", "%a!%")]
+    [InlineData("contains(Name,'a\\')", "[Products].[Name] like @p0 ESCAPE '!'", "%a\\%")]
+    [InlineData("contains(tolower(Name),'A_')", "LOWER([Products].[Name]) like @p0 ESCAPE '!'", "%a!_%")]
+    [InlineData("contains(trim(Name),'%')", "(TRIM([Products].[Name]) LIKE @p0 ESCAPE '!')", "%!%%")]
+    [InlineData("indexof(Name,'%') eq -1", "NOT ([Products].[Name] like @p0 ESCAPE '!')", "%!%%")]
+    [InlineData("matchespattern(Name,'^abc.*')", "[Products].[Name] like @p0", "abc%")]
+    [InlineData("matchespattern(Name,'^a_b.*c$')", "[Products].[Name] like @p0 ESCAPE '!'", "a!_b%c")]
+    [InlineData("matchespattern(Name,'')", "[Products].[Name] like @p0", "")]
+    [InlineData("matchespattern(Name,'^$')", "[Products].[Name] like @p0", "")]
+    [InlineData("matchespattern(Name,'$')", "[Products].[Name] like @p0", "")]
+    public void LikeWildcardsAreEscaped(string filter, string expectedPredicate, string expectedParam)
+    {
+        var (sql, parameters) = Convert("filter", filter);
+
+        Assert.Equal($"SELECT * FROM [Products] WHERE {expectedPredicate}", sql, ignoreCase: true);
+        Assert.Equal(expectedParam, Assert.Single(parameters).Value);
+    }
+
+    [Theory]
+    [InlineData("compute", "-1 as ")]
+    [InlineData("apply", "compute(true  as ")]
+    [InlineData("select", "X($select=y)")]
+    public void MalformedOptionThrowsODataException(string option, string value) =>
+        Assert.Throws<ODataException>(() => new ODataToSqlConverter(new EdmModelBuilder(), Compiler)
+            .ConvertToSQL("Products", new Dictionary<string, string> { [option] = value }));
+
+    [Fact]
+    public void SkipAcceptsLongValues()
+    {
+        var (_, parameters) = Convert("skip", "99999999999");
+
+        Assert.Equal(99999999999L, Assert.Single(parameters).Value);
+    }
+
+    [Fact]
+    public void LikeBracketIsEscapedOnSqlServerOnly()
+    {
+        var (_, parameters) = new ODataToSqlConverter(new TestsEdmModelBuilder(), new OracleCompiler())
+            .ConvertToSQL("Products", new Dictionary<string, string> { ["filter"] = "contains(Name,'[%')" });
+
+        Assert.Equal("%[!%%", Assert.Single(parameters).Value);
     }
 
     [Fact]
